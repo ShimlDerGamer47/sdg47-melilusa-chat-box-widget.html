@@ -17,19 +17,19 @@ document.addEventListener("DOMContentLoaded", () => {
     const durationSec =
       Number(params.get("twitch_chat_nachrichten_anzeige_dauer")) || 10;
 
+    const channelName = "melilusa";
+
     const slideDurationMs = 750;
     const slideEasing = "cubic-bezier(0.445, 0.05, 0.55, 0.95)";
 
-    const userCooldownMs = 1500;
-    const duplicateWindowMs = 10000;
-    const maxChars = 200;
-    const maxEmotes = 15;
-    const maxQueue = 30;
-    const maxQueueAgeMs = 8000;
-    const maxDomMessages = 40;
-    const maxAvatarFetches = 3;
-    const avatarFailMs = 30000;
     const avatarWaitMs = 1500;
+    const avatarFetchTimeoutMs = 4000;
+    const avatarDecodeTimeoutMs = 3000;
+    const avatarRetryMs = 30000;
+
+    const emoteFetchTimeoutMs = 5000;
+    const emoteWaitMs = 2000;
+    const emoteRefreshMs = 30 * 60 * 1000;
 
     const robotoBold = getComputedStyle(document.documentElement)
       .getPropertyValue("--font-family-var")
@@ -54,16 +54,17 @@ document.addEventListener("DOMContentLoaded", () => {
     };
 
     const messageQueue = [];
-    const lastMessageByUser = new Map();
+    const maxQueue = 30;
     const avatarCache = new Map();
-    const avatarFailed = new Map();
-    const fetchWaiters = [];
-    const glowElements = new Set();
-
+    const avatarFailedAt = new Map();
     let queueRunning = false;
-    let activeFetches = 0;
+
     let breatheBlur = 10;
     let breatheDirection = 1;
+
+    const thirdPartyEmotes = new Map();
+    let channelId = "";
+    let emotesReady = Promise.resolve();
 
     const wait = (ms) => new Promise((r) => setTimeout(r, ms));
 
@@ -150,7 +151,10 @@ document.addEventListener("DOMContentLoaded", () => {
       if (!element || element._removing) return;
       element._removing = true;
 
-      const finish = () => twitchFlipToken(() => element.remove());
+      const finish = () => {
+        (element._intervalIds || []).forEach((id) => clearInterval(id));
+        twitchFlipToken(() => element.remove());
+      };
 
       if (instant) {
         finish();
@@ -161,54 +165,61 @@ document.addEventListener("DOMContentLoaded", () => {
       setTimeout(finish, slideDurationMs);
     }
 
-    function glowTickToken() {
+    function randomFilterColor(element) {
       breatheBlur += breatheDirection;
       if (breatheBlur >= 11) breatheDirection = -1;
       if (breatheBlur <= 2) breatheDirection = 1;
 
       const rnd = () => Math.floor(Math.random() * 256);
 
-      glowElements.forEach((element) => {
-        if (!element.isConnected) {
-          glowElements.delete(element);
-          return;
-        }
-
-        element.style.filter = `drop-shadow(0 0 ${breatheBlur}px rgba(${rnd()}, ${rnd()}, ${rnd()}, 0.95))`;
-      });
+      element.style.filter = `drop-shadow(0 0 ${breatheBlur}px rgba(${rnd()}, ${rnd()}, ${rnd()}, 0.95))`;
     }
 
-    async function acquireFetchSlot() {
-      if (activeFetches < maxAvatarFetches) {
-        activeFetches++;
-        return;
+    async function fetchWithTimeout(url, timeoutMs) {
+      const controller = new AbortController();
+      const timer = setTimeout(() => controller.abort(), timeoutMs);
+
+      try {
+        const res = await fetch(url, { signal: controller.signal });
+        return res.ok ? res : null;
+      } catch (error) {
+        console.error(
+          error.name === "AbortError"
+            ? `Zeitlimit von ${timeoutMs} ms überschritten:`
+            : "Abruf fehlgeschlagen:",
+          url,
+        );
+        return null;
+      } finally {
+        clearTimeout(timer);
       }
-
-      await new Promise((resolve) => fetchWaiters.push(resolve));
     }
 
-    function releaseFetchSlot() {
-      const next = fetchWaiters.shift();
-      if (next) next();
-      else activeFetches--;
+    async function fetchJsonToken(url) {
+      const res = await fetchWithTimeout(url, emoteFetchTimeoutMs);
+      if (!res) return null;
+
+      try {
+        return await res.json();
+      } catch (error) {
+        console.error("Ungültiges JSON von:", url, error);
+        return null;
+      }
     }
 
     async function fetchTwitchProfileImgToken(twitchUser) {
-      await acquireFetchSlot();
+      const res = await fetchWithTimeout(
+        `https://decapi.me/twitch/avatar/${encodeURIComponent(twitchUser)}`,
+        avatarFetchTimeoutMs,
+      );
 
-      try {
-        const res = await fetch(
-          `https://decapi.me/twitch/avatar/${encodeURIComponent(twitchUser)}`,
-        );
-
-        if (res.ok) {
+      if (res) {
+        try {
           const url = (await res.text()).trim();
           if (url.startsWith("https://")) return url;
+        } catch (error) {
+          console.error("Fehler beim Lesen der DecApi-Antwort:", error);
         }
-      } catch (error) {
-        console.error("Fehler beim Aufrufen der DecApi:", error);
-      } finally {
-        releaseFetchSlot();
       }
 
       return clear;
@@ -216,10 +227,11 @@ document.addEventListener("DOMContentLoaded", () => {
 
     function twitchAvatarToken(twitchUser) {
       const key = String(twitchUser).toLowerCase();
+
       if (avatarCache.has(key)) return avatarCache.get(key);
 
-      const failedAt = avatarFailed.get(key);
-      if (failedAt && Date.now() - failedAt < avatarFailMs) {
+      const failedAt = avatarFailedAt.get(key);
+      if (failedAt && Date.now() - failedAt < avatarRetryMs) {
         return Promise.resolve(clear);
       }
 
@@ -230,14 +242,16 @@ document.addEventListener("DOMContentLoaded", () => {
 
         if (!url) {
           avatarCache.delete(key);
-          avatarFailed.set(key, Date.now());
+          avatarFailedAt.set(key, Date.now());
           return clear;
         }
+
+        avatarFailedAt.delete(key);
 
         try {
           const preload = new Image();
           preload.src = url;
-          await preload.decode();
+          await Promise.race([preload.decode(), wait(avatarDecodeTimeoutMs)]);
         } catch {}
 
         return url;
@@ -247,33 +261,98 @@ document.addEventListener("DOMContentLoaded", () => {
       return promise;
     }
 
+    const bttvImg = (id) => {
+      const base = `https://cdn.betterttv.net/emote/${id}`;
+      return {
+        src: `${base}/2x.webp`,
+        srcset: `${base}/1x.webp 1x, ${base}/2x.webp 2x, ${base}/3x.webp 3x`,
+      };
+    };
+
+    const seventvImg = (id) => {
+      const base = `https://cdn.7tv.app/emote/${id}`;
+      return {
+        src: `${base}/2x.webp`,
+        srcset: `${base}/1x.webp 1x, ${base}/2x.webp 2x, ${base}/4x.webp 4x`,
+      };
+    };
+
+    function addBttv(target, list) {
+      (Array.isArray(list) ? list : []).forEach((emote) => {
+        if (emote && emote.id && emote.code) {
+          target.set(emote.code, bttvImg(emote.id));
+        }
+      });
+    }
+
+    function addSeventv(target, emotes) {
+      (Array.isArray(emotes) ? emotes : []).forEach((emote) => {
+        if (emote && emote.id && emote.name) {
+          target.set(emote.name, seventvImg(emote.id));
+        }
+      });
+    }
+
+    async function loadEmotesToken() {
+      const next = new Map();
+
+      const [bttvGlobal, seventvGlobal, bttvChannel, seventvChannel] =
+        await Promise.all([
+          fetchJsonToken("https://api.betterttv.net/3/cached/emotes/global"),
+          fetchJsonToken("https://7tv.io/v3/emote-sets/global"),
+          channelId
+            ? fetchJsonToken(
+                `https://api.betterttv.net/3/cached/users/twitch/${channelId}`,
+              )
+            : null,
+          channelId
+            ? fetchJsonToken(`https://7tv.io/v3/users/twitch/${channelId}`)
+            : null,
+        ]);
+
+      addBttv(next, bttvGlobal);
+      addSeventv(next, seventvGlobal && seventvGlobal.emotes);
+      if (bttvChannel) {
+        addBttv(next, bttvChannel.channelEmotes);
+        addBttv(next, bttvChannel.sharedEmotes);
+      }
+      addSeventv(
+        next,
+        seventvChannel &&
+          seventvChannel.emote_set &&
+          seventvChannel.emote_set.emotes,
+      );
+
+      if (next.size) {
+        thirdPartyEmotes.clear();
+        next.forEach((value, key) => thirdPartyEmotes.set(key, value));
+      }
+    }
+
+    async function initEmotesToken() {
+      const res = await fetchWithTimeout(
+        `https://decapi.me/twitch/id/${encodeURIComponent(channelName)}`,
+        emoteFetchTimeoutMs,
+      );
+
+      if (res) {
+        try {
+          const id = (await res.text()).trim();
+          if (/^\d+$/.test(id)) channelId = id;
+        } catch {}
+      }
+
+      await loadEmotesToken();
+    }
+
     function twitchEnqueueToken(user, message, emotes, badgeKeys) {
-      const key = String(user).toLowerCase();
-      const now = Date.now();
-      const priority =
-        badgeKeys.includes("broadcaster") || badgeKeys.includes("moderator");
-
-      const last = lastMessageByUser.get(key);
-      if (last) {
-        if (last.message === message && now - last.time < duplicateWindowMs)
-          return;
-        if (!priority && now - last.time < userCooldownMs) return;
-      }
-      lastMessageByUser.set(key, { message, time: now });
-      if (lastMessageByUser.size > 500) lastMessageByUser.clear();
-
-      if (messageQueue.length >= maxQueue) {
-        const index = messageQueue.findIndex((item) => !item.priority);
-        messageQueue.splice(index === -1 ? 0 : index, 1);
-      }
+      if (messageQueue.length >= maxQueue) messageQueue.shift();
 
       messageQueue.push({
         user,
         message,
         emotes,
-        priority,
-        time: now,
-        badges: badgeKeys.map((k) => twitchBadgeIds[k]).filter(Boolean),
+        badges: badgeKeys.map((key) => twitchBadgeIds[key]).filter(Boolean),
         avatarPromise: twitchAvatarToken(user),
       });
 
@@ -288,21 +367,17 @@ document.addEventListener("DOMContentLoaded", () => {
         while (messageQueue.length) {
           const item = messageQueue.shift();
 
-          if (!item.priority && Date.now() - item.time > maxQueueAgeMs)
-            continue;
-
-          const avatarWait = messageQueue.length > 5 ? 200 : avatarWaitMs;
+          await Promise.race([emotesReady, wait(emoteWaitMs)]);
 
           item.avatar = await Promise.race([
             item.avatarPromise,
-            wait(avatarWait).then(() => clear),
+            wait(avatarWaitMs).then(() => clear),
           ]);
 
           twitchCreateElementMsg(item);
 
-          const minGap = messageQueue.length > 10 ? 80 : 120;
           await wait(
-            Math.max(minGap, Math.min(400, 1500 / (messageQueue.length + 1))),
+            Math.max(120, Math.min(400, 1500 / (messageQueue.length + 1))),
           );
         }
       } catch (error) {
@@ -321,9 +396,12 @@ document.addEventListener("DOMContentLoaded", () => {
       avatarPromise,
     }) {
       try {
-        const glow = (element) => glowElements.add(element);
+        const intervalIds = [];
+        const glow = (element) =>
+          intervalIds.push(setInterval(() => randomFilterColor(element), 1000));
 
         const messageEl = createEl("div", "twitch-profile-message-container");
+        messageEl._intervalIds = intervalIds;
 
         const imgBgEl = createEl(
           "div",
@@ -412,26 +490,46 @@ document.addEventListener("DOMContentLoaded", () => {
         const msgEl = createEl("p", "twitch-profile-message-p", msgWrapEl);
         glow(msgEl);
 
+        const appendText = (text) => {
+          text.split(/(\s+)/).forEach((part) => {
+            if (!part) return;
+
+            const emote = thirdPartyEmotes.get(part);
+            if (!emote) {
+              msgEl.append(part);
+              return;
+            }
+
+            const emoteEl = createEl("img", "twitch-emojie-img", msgEl);
+            emoteEl.decoding = "async";
+            emoteEl.loading = "eager";
+            emoteEl.srcset = emote.srcset;
+            emoteEl.src = emote.src;
+            emoteEl.alt = part;
+            randomFilterColor(emoteEl);
+            glow(emoteEl);
+            securityToken(emoteEl);
+          });
+        };
+
         if (message) {
-          const allChars = Array.from(message);
-          const truncated = allChars.length > maxChars;
-          const chars = truncated ? allChars.slice(0, maxChars) : allChars;
+          const chars = Array.from(message);
           const parts = [];
 
           Object.entries(emotes).forEach(([emoteId, ranges]) => {
             ranges.forEach((range) => {
               const [s, e] = range.split("-").map(Number);
-              if (e < chars.length) parts.push({ s, e, emoteId });
+              parts.push({ s, e, emoteId });
             });
           });
           parts.sort((a, b) => a.s - b.s);
 
           let pos = 0;
 
-          parts.slice(0, maxEmotes).forEach(({ s, e, emoteId }) => {
+          parts.forEach(({ s, e, emoteId }) => {
             if (s < pos) return;
 
-            msgEl.append(chars.slice(pos, s).join(""));
+            appendText(chars.slice(pos, s).join(""));
             pos = e + 1;
 
             const base = `https://static-cdn.jtvnw.net/emoticons/v2/${emoteId}/default/dark`;
@@ -441,11 +539,12 @@ document.addEventListener("DOMContentLoaded", () => {
             emoteEl.srcset = `${base}/1.0 1x, ${base}/2.0 2x, ${base}/4.0 4x`;
             emoteEl.src = `${base}/2.0`;
             emoteEl.alt = chars.slice(s, e + 1).join("");
+            randomFilterColor(emoteEl);
             glow(emoteEl);
             securityToken(emoteEl);
           });
 
-          msgEl.append(chars.slice(pos).join("") + (truncated ? "…" : ""));
+          appendText(chars.slice(pos).join(""));
         }
 
         [
@@ -465,10 +564,6 @@ document.addEventListener("DOMContentLoaded", () => {
           trimOverflowToken();
         });
         chatElementSlideInOut(messageEl, true);
-
-        while (twitchChatBoxDiv.children.length > maxDomMessages) {
-          twitchRemoveMsg(twitchChatBoxDiv.firstElementChild, true);
-        }
 
         setTimeout(() => twitchRemoveMsg(messageEl), durationSec * 1000);
       } catch (error) {
@@ -529,17 +624,19 @@ document.addEventListener("DOMContentLoaded", () => {
     }
 
     function twitchComfyJsToken() {
-      ComfyJS.Init("melilusa");
+      ComfyJS.Init(channelName);
 
       ComfyJS.onChat = (user, message, flags, self, extra) => {
         if (excludedUsers.has(String(user).toLowerCase())) return;
 
+        if (!channelId && extra && /^\d+$/.test(String(extra.roomId || ""))) {
+          channelId = String(extra.roomId);
+          emotesReady = loadEmotesToken();
+        }
+
         const badgeKeys = Object.keys((extra && extra.userBadges) || {});
         if (flags && flags.broadcaster && !badgeKeys.includes("broadcaster")) {
           badgeKeys.push("broadcaster");
-        }
-        if (flags && flags.mod && !badgeKeys.includes("moderator")) {
-          badgeKeys.push("moderator");
         }
 
         twitchEnqueueToken(
@@ -566,8 +663,13 @@ document.addEventListener("DOMContentLoaded", () => {
     securityToken(document.body);
     securityToken(twitchChatBoxDiv);
     headStyleToken();
-    setInterval(glowTickToken, 1000);
     window.addEventListener("resize", trimOverflowToken);
+
+    emotesReady = initEmotesToken();
+    setInterval(() => {
+      emotesReady = loadEmotesToken();
+    }, emoteRefreshMs);
+
     twitchComfyJsToken();
   } catch (error) {
     console.error("Haupt-Fehler:", error);
